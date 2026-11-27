@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bearbit Cover (lite)
 // @namespace    kitti.local
-// @version      0.6.2
+// @version      0.6.3
 // @description  หน้าปก, รูปใหญ่, อัลบั้ม, ปุ่มขยาย, สีเทาเมื่อโหลดแล้ว ฯลฯ — เขียนใหม่จาก concept ของ cover-next
 // @homepageURL  https://github.com/kitti332/bearbit-cover
 // @updateURL    https://raw.githubusercontent.com/kitti332/bearbit-cover/main/bearbit-cover.user.js
@@ -193,6 +193,24 @@
   const torrentLinks = (root) => [...root.querySelectorAll('a[href*="details.php"]')]
     .filter((a) => TORRENT_HREF.test(a.getAttribute('href') || ''));
 
+  // จับเฉพาะลิงก์ดาวน์โหลด .torrent จริง (download.php / downloadnew.php)
+  // ไม่ให้ติดปุ่ม VIP ของดีไซน์ใหม่ (nDonatedN.php?...&ev=download_button&... / .bb-lock-download)
+  const DOWNLOAD_HREF = /(^|\/)download\w*\.php(\?|$)/i;
+  const downloadLinksIn = (root) => [...root.querySelectorAll('a[href*="download"]')]
+    .filter((a) => !a.classList.contains('bb-lock-download') && DOWNLOAD_HREF.test(a.getAttribute('href') || ''));
+
+  // ดีไซน์ใหม่ของ details.php มี .bb-descr 2 จุด: ตัวแรกในการ์ดบนเป็นแค่คำโปรยสั้น ๆ
+  // คำอธิบายเต็มอยู่ในแถวหัวข้อ "Description" (td.heading หรือ td.rowhead เดิม) หรือ .bb-descr ตัวสุดท้าย
+  const findDescrEl = (doc) => {
+    const labelCell = [...doc.querySelectorAll('td.heading, td.rowhead')]
+      .find((t) => /^description$/i.test(t.textContent.trim()));
+    const rowDescr = labelCell?.nextElementSibling?.querySelector('.bb-descr')
+      || labelCell?.nextElementSibling;
+    if (rowDescr) return rowDescr;
+    const all = doc.querySelectorAll('.bb-descr');
+    return all[all.length - 1] || null;
+  };
+
   // หน้ารายละเอียดของเรื่องที่เคยโหลด เขียนว่า "คุณเคยดาวน์โหลดไฟล์ .torrent นี้แล้ว"
   const DOWNLOADED_MARK = /คุณเคยดาวน์โหลดไฟล์ \.torrent นี้แล้ว|เคยโหลดแล้ว \/ โหลดซ้ำ|\(Downloaded ไปแล้ว\)/;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -270,16 +288,29 @@
     doc.querySelectorAll('.bb-descr img').forEach((img) => add(img.getAttribute('src') || img.dataset.src));
     // แถว ScreenShot
     let shotPage = null;
-    for (const th of doc.querySelectorAll('td.rowhead')) {
+    let shotDirect = false;
+    const shotThumbs = [];
+    for (const th of doc.querySelectorAll('td.rowhead, td.heading')) {
       if (th.textContent.trim().toLowerCase() !== 'screenshot') continue;
       const cell = th.nextElementSibling;
-      cell?.querySelectorAll('img[src]').forEach((img) => add(img.getAttribute('src')));
+      cell?.querySelectorAll('img[src]').forEach((img) => shotThumbs.push(img.getAttribute('src')));
       const href = cell?.querySelector('a[href^="http"]')?.getAttribute('href');
-      if (href) IMG_EXT.test(href) ? add(href) : (shotPage = href);
+      if (href) {
+        if (IMG_EXT.test(href)) { add(href); shotDirect = true; }
+        else shotPage = href;
+      }
     }
     if (shotPage) {
       const real = await resolveImagePage(shotPage);
-      if (real) images.unshift(real); // ScreenShot ที่ผู้ลงตั้งไว้ = ปก
+      if (real) {
+        const idx = images.indexOf(real);
+        if (idx >= 0) images.splice(idx, 1);
+        images.unshift(real); // ScreenShot ที่ผู้ลงตั้งไว้ = ปก
+      } else if (!shotDirect) {
+        shotThumbs.forEach((s) => add(enlarge(s)));
+      }
+    } else if (!shotDirect) {
+      shotThumbs.forEach((s) => add(enlarge(s)));
     }
     return { cover: images[0] || '', images: images.slice(0, 30) };
   };
@@ -497,7 +528,9 @@
     const titleLink = torrentLinks(tr)[0];
     const id = torrentIdFromHref(titleLink?.getAttribute('href'));
     if (!id) return null; // แถวโฆษณา/คั่น → ข้าม
-    const camLink = tr.querySelector('a > img[src*="cam"]')?.parentElement;
+    const camLink = tr.querySelector('a.bb-preview-btn[href^="http"]')
+      || tr.querySelector('a > img[src*="cam"]')?.parentElement;
+    const camHref = camLink?.getAttribute('href') || '';
     const nativeImg = tr.querySelector('td.poster-column img');
     const nativeSrc = nativeImg?.getAttribute('src') || '';
     // ดึงค่าตอน parse (ก่อนเราแทรกคอลัมน์ปก ซึ่งจะทำให้เลขคอลัมน์เลื่อน)
@@ -509,10 +542,10 @@
       title: titleLink.textContent.trim(),
       stats: { size: stat('size'), done: stat('done'), seed: stat('seed'), peer: stat('peer') },
       detailUrl: new URL(titleLink.getAttribute('href'), location.href).href,
-      directCover: camLink?.getAttribute('href') || null,
+      directCover: IMG_EXT.test(camHref) ? camHref : null,
       nativeImg: nativeImg && !/no_poster/i.test(nativeSrc) ? nativeImg : null,
       nativeCell: tr.querySelector('td.poster-column'),
-      downloadLinks: [...tr.querySelectorAll('a[href*="download"]')],
+      downloadLinks: downloadLinksIn(tr),
     };
   };
 
@@ -649,8 +682,7 @@
     openModal(el('div', {}, head, body));
     try {
       const doc = await detailDoc(row.id, row.detailUrl);
-      const src = doc.querySelector('.bb-descr')
-        || [...doc.querySelectorAll('td.rowhead')].find((t) => /^description$/i.test(t.textContent.trim()))?.nextElementSibling;
+      const src = findDescrEl(doc);
       body.replaceChildren();
       if (!src) { body.textContent = 'ไม่พบคำอธิบาย'; return; }
       const copy = sanitize(document.importNode(src, true));
@@ -694,7 +726,10 @@
       },
     }));
     const { size, done, seed, peer } = row.stats;
-    line.append(el('span', { textContent: `ขนาด: ${size} | เสร็จ: ${done} | ปล่อย: ${seed} | ดูด: ${peer}` }));
+    const parts = [`ขนาด: ${size}`];
+    if (done !== '-') parts.push(`เสร็จ: ${done}`);
+    parts.push(`ปล่อย: ${seed}`, `ดูด: ${peer}`);
+    line.append(el('span', { textContent: parts.join(' | ') }));
     box.append(line);
     return box;
   };
@@ -783,7 +818,9 @@
     if (cfg.expandButton) {
       const btn = el('a', { href: '#', className: 'bbc-expand-btn', textContent: '▾ ขยาย' });
       btn.addEventListener('click', (e) => { e.preventDefault(); toggleExpand(row, btn); });
-      row.titleLink.closest('td').append(' ', btn);
+      const cell = row.titleLink.closest('td');
+      const actions = cell?.querySelector('.bb-file-actions');
+      (actions || cell)?.append(' ', btn);
     }
 
     if (!cfg.preview) return;
@@ -829,9 +866,6 @@
   const allRows = [];
 
   const runListPage = () => {
-    const tables = findListTables(); // อาจมีหลายตาราง เช่น ปักหมุด + ตารางหลัก
-    if (!tables.length) { log('no list table'); return; }
-
     const byCell = new Map();
     const observer = new IntersectionObserver((entries) => {
       for (const ent of entries) {
@@ -841,7 +875,9 @@
       }
     }, { rootMargin: '400px' });
 
-    for (const table of tables) {
+    const processTable = (table) => {
+      if (table.dataset.bbcDone) return;
+      table.dataset.bbcDone = '1';
       const hasNative = !!table.querySelector('td.poster-column');
       const addColumn = cfg.preview && !hasNative;
       if (cfg.preview && hasNative) {
@@ -859,6 +895,16 @@
       rows.forEach((row) => enhanceRow(row, { observer, byCell, addColumn }));
       allRows.push(...rows);
       log('table rows', rows.length, hasNative ? '(native posters)' : '(+cover column)');
+    };
+
+    const tables = findListTables(); // อาจมีหลายตาราง เช่น ปักหมุด + ตารางหลัก
+    if (!tables.length) log('no list table');
+    tables.forEach(processTable);
+
+    const sticky = document.getElementById('sticky-torrents-container');
+    if (sticky) {
+      new MutationObserver(() => findListTables().forEach(processTable))
+        .observe(sticky, { childList: true, subtree: true });
     }
   };
 
@@ -927,12 +973,12 @@
   const runDetailPage = () => {
     const id = idFromHref(location.search);
     if (!id) return;
-    document.querySelectorAll('a[href*="download"]').forEach((a) =>
+    downloadLinksIn(document).forEach((a) =>
       a.addEventListener('click', () => markAsDownloaded(id)));
     // เว็บบอกเองว่าเคยโหลดแล้ว
     if (DOWNLOADED_MARK.test(document.body.textContent)) markAsDownloaded(id);
     // แถบปุ่มสลับโหมดย่อรูป วางเหนือคำอธิบาย
-    const descr = document.querySelector('.bb-descr');
+    const descr = findDescrEl(document);
     if (descr) descr.before(fitBar());
     if (cfg.cleanBookmarks) {
       document.querySelectorAll('a[href*="bookmarks.php"]').forEach((a) => { a.style.display = 'none'; });
@@ -1025,9 +1071,18 @@
     html.bbc-pfit-both   .bbc-hover { max-width: 45vw; max-height: 88vh; }
     html.bbc-pfit-width  .bbc-hover { max-width: 45vw; }
     html.bbc-pfit-height .bbc-hover { max-height: 88vh; }
-    tr.bbc-done a b, tr.bbc-done a { color: #999 !important; }
+    tr.bbc-done a:not(.bb-preview-btn):not(.bb-lock-download):not(.bookmark-btn):not(.bbc-btn),
+    tr.bbc-done a:not(.bb-preview-btn):not(.bb-lock-download):not(.bookmark-btn):not(.bbc-btn) b {
+      color: #999 !important;
+    }
     .bbc-expand-btn { font-size: 11px; color: #888 !important; text-decoration: none; white-space: nowrap; }
     .bbc-expand-cell { padding: 8px !important; background: rgba(0,0,0,.04); }
+    html.bb-dark .bbc-expand-cell { background: rgba(255,255,255,.05); }
+    html.bb-dark .bbc-modal-panel { background: #1e293b; color: #e2e8f0; }
+    html.bb-dark .bbc-modal-close { color: #94a3b8; }
+    html.bb-dark .bbc-desc-title { color: #93c5fd !important; }
+    html.bb-dark .bbc-fit-bar button { background: #334155; color: #e2e8f0; border-color: #475569; }
+    html.bb-dark .bbc-fit-bar button.on { background: #2563eb; border-color: #2563eb; color: #fff; }
     .bbc-expand-bar { margin-bottom: 6px; font-weight: bold; }
     .bbc-expand-grid { display: flex; flex-wrap: wrap; gap: 6px; }
     .bbc-expand-grid img { max-height: 260px; max-width: 100%; cursor: zoom-in; border-radius: 4px; }
